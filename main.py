@@ -35,7 +35,7 @@ DB_NAME = "ali_nexus.db"
 DAILY_REWARD = 5
 REFERRAL_REWARD = 10
 
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 logging.basicConfig(
     level=logging.INFO,
