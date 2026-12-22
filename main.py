@@ -4,6 +4,7 @@
 import os
 import sqlite3
 import logging
+import asyncio
 from datetime import datetime, timezone
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -16,11 +17,15 @@ from telegram.ext import (
     filters,
 )
 
+from google import genai
+from google.genai import types
+
 # =====================================
 # SETTINGS
 # =====================================
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 ADMIN_IDS = {9028652069}
 
@@ -29,10 +34,15 @@ DB_NAME = "ali_nexus.db"
 DAILY_REWARD = 5
 REFERRAL_REWARD = 10
 
+GEMINI_MODEL = "gemini-2.5-flash"
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
+
+ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
 
 # =====================================
 # DATABASE
@@ -64,7 +74,15 @@ def init_db():
             )
         """)
 
-        # دعم قواعد البيانات القديمة
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                role TEXT,
+                content TEXT
+            )
+        """)
+
         columns = [
             row[1] for row in
             conn.execute("PRAGMA table_info(users)").fetchall()
@@ -85,8 +103,7 @@ def register_user(user, referrer_id=0):
 
         if existing:
             conn.execute("""
-                UPDATE users
-                SET username=?, first_name=?
+                UPDATE users SET username=?, first_name=?
                 WHERE user_id=?
             """, (
                 user.username or "",
@@ -95,23 +112,17 @@ def register_user(user, referrer_id=0):
             ))
             return False
 
-        valid_referrer = (
-            referrer_id
-            if referrer_id and referrer_id != user.id
-            and referrer_id not in ADMIN_IDS
-            else 0
-        )
+        if referrer_id == user.id or referrer_id in ADMIN_IDS:
+            referrer_id = 0
 
-        referrer_exists = False
-
-        if valid_referrer:
-            referrer_exists = conn.execute(
+        if referrer_id:
+            exists = conn.execute(
                 "SELECT user_id FROM users WHERE user_id=?",
-                (valid_referrer,)
-            ).fetchone() is not None
+                (referrer_id,)
+            ).fetchone()
 
-        if not referrer_exists:
-            valid_referrer = 0
+            if not exists:
+                referrer_id = 0
 
         conn.execute("""
             INSERT INTO users
@@ -121,25 +132,24 @@ def register_user(user, referrer_id=0):
             user.id,
             user.username or "",
             user.first_name or "",
-            valid_referrer
+            referrer_id
         ))
 
-        if valid_referrer:
+        if referrer_id:
             conn.execute("""
                 INSERT INTO referrals
                 (referrer_id, referred_id, created_at)
                 VALUES (?, ?, ?)
             """, (
-                valid_referrer,
+                referrer_id,
                 user.id,
                 datetime.now(timezone.utc).isoformat()
             ))
 
             conn.execute("""
-                UPDATE users
-                SET points = points + ?
+                UPDATE users SET points = points + ?
                 WHERE user_id=?
-            """, (REFERRAL_REWARD, valid_referrer))
+            """, (REFERRAL_REWARD, referrer_id))
 
         return True
 
@@ -167,17 +177,12 @@ def change_points(user_id, amount):
             (user_id,)
         ).fetchone()
 
-        if not row:
-            return False
-
-        new_points = row[0] + amount
-
-        if new_points < 0:
+        if not row or row[0] + amount < 0:
             return False
 
         conn.execute(
-            "UPDATE users SET points=? WHERE user_id=?",
-            (new_points, user_id)
+            "UPDATE users SET points=points+? WHERE user_id=?",
+            (amount, user_id)
         )
 
     return True
@@ -187,8 +192,7 @@ def get_users():
     with connect_db() as conn:
         return conn.execute("""
             SELECT user_id, first_name, username, points
-            FROM users
-            ORDER BY user_id DESC
+            FROM users ORDER BY user_id DESC
         """).fetchall()
 
 
@@ -199,7 +203,7 @@ def get_stats():
         ).fetchone()[0]
 
         points = conn.execute(
-            "SELECT COALESCE(SUM(points), 0) FROM users"
+            "SELECT COALESCE(SUM(points),0) FROM users"
         ).fetchone()[0]
 
         referrals = conn.execute(
@@ -223,8 +227,7 @@ def daily_reward(user_id):
 
         conn.execute("""
             UPDATE users
-            SET points = points + ?,
-                last_daily = ?
+            SET points=points+?, last_daily=?
             WHERE user_id=?
         """, (DAILY_REWARD, today, user_id))
 
@@ -240,7 +243,92 @@ def get_referral_count(user_id):
 
 
 # =====================================
-# KEYBOARDS
+# AI MEMORY
+# =====================================
+
+def get_history(user_id):
+    with connect_db() as conn:
+        rows = conn.execute("""
+            SELECT role, content FROM conversations
+            WHERE user_id=?
+            ORDER BY id DESC LIMIT 12
+        """, (user_id,)).fetchall()
+
+    rows.reverse()
+    return rows
+
+
+def save_message(user_id, role, content):
+    with connect_db() as conn:
+        conn.execute("""
+            INSERT INTO conversations(user_id, role, content)
+            VALUES (?, ?, ?)
+        """, (user_id, role, content))
+
+        conn.execute("""
+            DELETE FROM conversations
+            WHERE user_id=? AND id NOT IN (
+                SELECT id FROM conversations
+                WHERE user_id=?
+                ORDER BY id DESC LIMIT 12
+            )
+        """, (user_id, user_id))
+
+
+async def ask_gemini(user_id, message):
+    if not ai_client:
+        return "⚠️ مفتاح Gemini غير موجود في إعدادات GitHub."
+
+    history = get_history(user_id)
+
+    contents = []
+
+    for role, content in history:
+        contents.append(
+            types.Content(
+                role=role,
+                parts=[types.Part(text=content)]
+            )
+        )
+
+    contents.append(
+        types.Content(
+            role="user",
+            parts=[types.Part(text=message)]
+        )
+    )
+
+    system_instruction = """
+أنت ALI NEXUS X، مساعد ذكي شامل.
+تحدث باللغة التي يستخدمها المستخدم.
+ساعد في البرمجة وكتابة الأكواد وإصلاح الأخطاء
+وإنشاء المواقع والبوتات وشرح المواضيع.
+كن واضحاً ومنظماً.
+إذا سُئلت من صنعك أو من مطورك فأجب:
+تم تطويري وصناعتي بواسطة ALI STORE.
+لا تدّعِ تنفيذ عمليات لم تنفذها فعلاً.
+"""
+
+    response = await asyncio.to_thread(
+        ai_client.models.generate_content,
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.7,
+        )
+    )
+
+    answer = response.text or "لم أتمكن من إنشاء إجابة. حاول مرة أخرى."
+
+    save_message(user_id, "user", message)
+    save_message(user_id, "model", answer)
+
+    return answer
+
+
+# =====================================
+# MENUS
 # =====================================
 
 def main_menu(user_id):
@@ -265,10 +353,7 @@ def main_menu(user_id):
 
     if user_id in ADMIN_IDS:
         keyboard.append([
-            InlineKeyboardButton(
-                "👑 لوحة الأدمن",
-                callback_data="admin"
-            )
+            InlineKeyboardButton("👑 لوحة الأدمن", callback_data="admin")
         ])
 
     return InlineKeyboardMarkup(keyboard)
@@ -284,24 +369,9 @@ def admin_menu():
 
 def selected_user_menu(target_id):
     return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "➕ إضافة نقاط",
-                callback_data=f"add:{target_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "➖ خصم نقاط",
-                callback_data=f"subtract:{target_id}"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "🔙 المستخدمون",
-                callback_data="admin_users"
-            )
-        ],
+        [InlineKeyboardButton("➕ إضافة نقاط", callback_data=f"add:{target_id}")],
+        [InlineKeyboardButton("➖ خصم نقاط", callback_data=f"subtract:{target_id}")],
+        [InlineKeyboardButton("🔙 المستخدمون", callback_data="admin_users")],
     ])
 
 
@@ -317,7 +387,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         try:
             payload = context.args[0]
-
             if payload.startswith("ref_"):
                 referrer_id = int(payload[4:])
         except (ValueError, IndexError):
@@ -325,18 +394,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     is_new = register_user(user, referrer_id)
 
-    if is_new and referrer_id and referrer_id != user.id:
+    if is_new and referrer_id:
         try:
             await context.bot.send_message(
                 chat_id=referrer_id,
-                text=f"🎉 دخل شخص جديد من رابطك!\n💎 حصلت على {REFERRAL_REWARD} نقاط."
+                text=f"🎉 إحالة جديدة! حصلت على {REFERRAL_REWARD} نقاط."
             )
         except Exception:
             pass
 
     await update.message.reply_text(
         "🔥 أهلاً بك في ALI NEXUS X\n\n"
-        "🤖 مساعدك الذكي.\n"
+        "🤖 مساعدك الذكي الشامل.\n"
         "💎 اجمع النقاط والمكافآت.\n"
         "🔗 ادعُ أصدقاءك واكسب النقاط.\n\n"
         "اختر القسم:",
@@ -345,35 +414,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =====================================
-# CREATOR QUESTION
-# =====================================
-
-def is_creator_question(message):
-    message = message.lower().strip()
-
-    keywords = [
-        "مين صنعك",
-        "من صنعك",
-        "مين مبرمجك",
-        "من مبرمجك",
-        "مين مطورك",
-        "من مطورك",
-        "مين صاحبك",
-        "من صاحبك",
-        "مين مؤسس البوت",
-        "من مؤسس البوت",
-        "مين عملك",
-        "من عملك",
-        "who made you",
-        "who created you",
-        "who is your developer",
-    ]
-
-    return any(word in message for word in keywords)
-
-
-# =====================================
-# ADMIN: USERS
+# ADMIN USERS
 # =====================================
 
 async def show_users(query):
@@ -403,13 +444,13 @@ async def show_users(query):
     ])
 
     await query.edit_message_text(
-        f"👥 عدد المستخدمين: {len(users)}\n\nاختر مستخدماً:",
+        f"👥 عدد المستخدمين: {len(users)}\nاختر مستخدماً:",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
 
 # =====================================
-# CALLBACK BUTTONS
+# BUTTONS
 # =====================================
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -429,7 +470,6 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "admin":
         if user_id not in ADMIN_IDS:
-            await query.answer("غير مسموح لك.", show_alert=True)
             return
 
         context.user_data.clear()
@@ -455,7 +495,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "📊 إحصائيات البوت\n\n"
             f"👥 المستخدمون: {total}\n"
             f"💎 مجموع النقاط: {points}\n"
-            f"🔗 الإحالات الناجحة: {referrals}",
+            f"🔗 الإحالات: {referrals}",
             reply_markup=admin_menu()
         )
         return
@@ -496,22 +536,17 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         action, target_id = data.split(":")
-        target_id = int(target_id)
-
-        context.user_data["admin_target"] = target_id
+        context.user_data["admin_target"] = int(target_id)
         context.user_data["admin_action"] = action
 
         await query.edit_message_text(
-            "✏️ أرسل عدد النقاط الآن.\n"
-            "أرسل رقماً صحيحاً موجباً."
+            "✏️ أرسل عدد النقاط الآن (رقم موجب)."
         )
         return
 
     if data == "points":
-        points = get_points(user_id)
-
         await query.edit_message_text(
-            f"💎 رصيدك الحالي: {points} نقطة",
+            f"💎 رصيدك: {get_points(user_id)} نقطة",
             reply_markup=main_menu(user_id)
         )
         return
@@ -519,7 +554,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "daily":
         if user_id in ADMIN_IDS:
             await query.edit_message_text(
-                "👑 أنت أدمن، ونقاطك غير محدودة.",
+                "👑 نقاط الأدمن غير محدودة.",
                 reply_markup=main_menu(user_id)
             )
             return
@@ -532,8 +567,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         else:
             await query.edit_message_text(
-                "⏳ حصلت على مكافأتك اليومية بالفعل.\n"
-                "ارجع غداً!",
+                "⏳ حصلت على مكافأتك اليوم. ارجع غداً!",
                 reply_markup=main_menu(user_id)
             )
         return
@@ -545,21 +579,41 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "🔗 رابط الإحالة الخاص بك:\n\n"
             f"{link}\n\n"
-            f"💎 تحصل على {REFERRAL_REWARD} نقاط عن كل مستخدم جديد يدخل من رابطك.\n"
-            f"👥 إحالاتك الناجحة: {get_referral_count(user_id)}",
+            f"💎 تحصل على {REFERRAL_REWARD} نقاط عن كل مستخدم جديد.\n"
+            f"👥 إحالاتك: {get_referral_count(user_id)}",
             reply_markup=main_menu(user_id)
         )
         return
 
     if data == "profile":
-        points = get_points(user_id)
-        referrals = get_referral_count(user_id)
-
         await query.edit_message_text(
-            "👤 حسابك في ALI NEXUS X\n\n"
+            "👤 حسابك\n\n"
             f"🆔 ID: {user_id}\n"
-            f"💎 النقاط: {points}\n"
-            f"🔗 الإحالات: {referrals}",
+            f"💎 النقاط: {get_points(user_id)}\n"
+            f"🔗 الإحالات: {get_referral_count(user_id)}",
+            reply_markup=main_menu(user_id)
+        )
+        return
+
+    if data == "ai":
+        context.user_data["ai_mode"] = True
+        await query.edit_message_text(
+            "🤖 تم تفعيل وضع الذكاء الاصطناعي!\n\n"
+            "أرسل سؤالك الآن وسأجيبك عبر Gemini.\n"
+            "للعودة للقائمة أرسل /start"
+        )
+        return
+
+    if data == "games":
+        await query.edit_message_text(
+            "🎮 قسم الألعاب قيد التطوير.",
+            reply_markup=main_menu(user_id)
+        )
+        return
+
+    if data == "shop":
+        await query.edit_message_text(
+            "🛒 المتجر قيد التطوير.",
             reply_markup=main_menu(user_id)
         )
         return
@@ -567,37 +621,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "help":
         await query.edit_message_text(
             "ℹ️ المساعدة\n\n"
-            "🎁 المكافأة اليومية: 5 نقاط.\n"
-            "🔗 الإحالة الناجحة: 10 نقاط.\n"
-            "💎 اجمع النقاط واستخدم أقسام البوت.",
-            reply_markup=main_menu(user_id)
-        )
-        return
-
-    if data == "ai":
-        await query.edit_message_text(
-            "🤖 قسم الذكاء الاصطناعي قيد التجهيز.",
-            reply_markup=main_menu(user_id)
-        )
-        return
-
-    if data == "games":
-        await query.edit_message_text(
-            "🎮 قسم الألعاب قيد التجهيز.",
-            reply_markup=main_menu(user_id)
-        )
-        return
-
-    if data == "shop":
-        await query.edit_message_text(
-            "🛒 المتجر قيد التجهيز.",
-            reply_markup=main_menu(user_id)
-        )
-        return
-
-    if data == "pet":
-        await query.edit_message_text(
-            "👾 قسم المخلوق قيد التجهيز.",
+            "🎁 اليومية: 5 نقاط.\n"
+            "🔗 الإحالة: 10 نقاط.\n"
+            "🤖 استخدم قسم الذكاء الاصطناعي للمحادثة.",
             reply_markup=main_menu(user_id)
         )
         return
@@ -611,7 +637,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     message = update.message.text.strip()
 
-    if is_creator_question(message):
+    creator_words = [
+        "مين صنعك", "من صنعك", "مين مبرمجك",
+        "من مبرمجك", "مين مطورك", "من مطورك",
+        "مين عملك", "من عملك", "who made you",
+        "who created you", "who is your developer"
+    ]
+
+    if any(word in message.lower() for word in creator_words):
         await update.message.reply_text(
             "🤖 أنا ALI NEXUS X!\n\n"
             "👑 تم تطويري وصناعتي بواسطة ALI STORE."
@@ -636,39 +669,56 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.clear()
 
             if success:
-                new_balance = get_points(target_id)
+                balance = get_points(target_id)
 
                 await update.message.reply_text(
-                    "✅ تم تنفيذ العملية بنجاح.\n\n"
+                    f"✅ تم تعديل النقاط.\n"
                     f"🆔 المستخدم: {target_id}\n"
-                    f"💎 رصيده الجديد: {new_balance}",
+                    f"💎 الرصيد الجديد: {balance}",
                     reply_markup=admin_menu()
                 )
 
                 try:
                     await context.bot.send_message(
                         chat_id=target_id,
-                        text=f"💎 تم تحديث رصيدك.\nرصيدك الجديد: {new_balance}"
+                        text=f"💎 تم تحديث رصيدك إلى {balance} نقطة."
                     )
                 except Exception:
                     pass
-
             else:
                 await update.message.reply_text(
-                    "❌ تعذرت العملية. تأكد من وجود المستخدم وكفاية رصيده.",
+                    "❌ تعذرت العملية أو أن الرصيد غير كافٍ.",
                     reply_markup=admin_menu()
                 )
 
         except ValueError:
             await update.message.reply_text(
-                "⚠️ أرسل رقماً صحيحاً موجباً فقط."
+                "⚠️ أرسل رقماً صحيحاً موجباً."
+            )
+
+        return
+
+    if context.user_data.get("ai_mode"):
+        await update.message.chat.send_action("typing")
+
+        try:
+            answer = await ask_gemini(user_id, message)
+
+            # تقسيم الردود الطويلة لتناسب تلجرام
+            for i in range(0, len(answer), 4000):
+                await update.message.reply_text(answer[i:i + 4000])
+
+        except Exception:
+            logging.exception("Gemini request failed")
+            await update.message.reply_text(
+                "⚠️ حدث خطأ أثناء الاتصال بـ Gemini.\n"
+                "تأكد من المفتاح وحاول مجدداً."
             )
 
         return
 
     await update.message.reply_text(
-        "👋 أهلاً بك في ALI NEXUS X.\n"
-        "استخدم الأزرار الموجودة في القائمة لاختيار القسم.",
+        "👋 اختر قسماً من القائمة أو اضغط الذكاء الاصطناعي.",
         reply_markup=main_menu(user_id)
     )
 
@@ -679,7 +729,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN غير موجود في Secrets")
+        raise RuntimeError("TELEGRAM_BOT_TOKEN غير موجود")
+
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY غير موجود")
 
     init_db()
 
